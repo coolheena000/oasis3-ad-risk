@@ -1,0 +1,13 @@
+mri_all/
+mri_test/
+clinical_data/
+preproc/
+results/
+*.zip
+*.csv
+*.nii.gz
+*.npy
+.nitrc_cookie.txt
+download_log.txt
+.DS_Store
+__pycache__/
