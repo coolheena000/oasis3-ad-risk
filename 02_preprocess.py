@@ -29,6 +29,7 @@ import ants
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import nibabel as nib
 import numpy as np
 import pandas as pd
 import torch
@@ -46,11 +47,39 @@ def pick_t1(session: Path):
     """run-01 if there are several runs, else the only T1w. None if not ready."""
     if (session / "scans").exists():  # still being unzipped by the downloader
         return None
-    files = sorted(session.rglob("*T1w.nii.gz"))
+    # skip hippocampus-only slabs: they do not cover the whole brain
+    files = sorted(f for f in session.rglob("*T1w.nii.gz") if "acq-hippocampus" not in f.name)
     if not files:
         return None
     run1 = [f for f in files if "run-01" in f.name]
     return run1[0] if run1 else files[0]
+
+
+def fix_orientation(t1: Path, tmp: Path) -> Path:
+    """Give scans without orientation info (old Siemens Vision 1.5T) a correct header.
+
+    In these files qform and sform codes are both 0. The images show that axis 0
+    runs front->back and axis 1 runs bottom->top. Axis 2 runs right->left: the
+    file does not say so, it was inferred from brain asymmetry (this direction
+    matched the other scans better in 12 of 12 scans tested).
+    """
+    img = nib.load(t1)
+    if int(img.header["qform_code"]) or int(img.header["sform_code"]):
+        return t1
+    if img.shape != (256, 256, 128):
+        raise ValueError(f"no orientation info and unknown scan type {img.shape}")
+    dx, dy, dz = (float(z) for z in img.header.get_zooms()[:3])
+    nx, ny, nz = img.shape
+    affine = np.array([[0, 0, -dz, dz * nz / 2],
+                       [-dx, 0, 0, dx * nx / 2],
+                       [0, dy, 0, -dy * ny / 2],
+                       [0, 0, 0, 1]])
+    fixed = nib.Nifti1Image(np.asanyarray(img.dataobj), affine)
+    fixed.set_qform(affine, code=1)
+    fixed.set_sform(affine, code=1)
+    out = tmp / "t1_oriented.nii.gz"
+    nib.save(fixed, out)
+    return out
 
 
 def get_template():
@@ -123,13 +152,15 @@ def main():
         t0 = time.time()
         tmp = Path(tempfile.mkdtemp(prefix="pp_"))
         try:
+            src = fix_orientation(t1, tmp)
+
             # 2) skull strip
             bet_out = tmp / "brain.nii.gz"
-            hdbet_predict(str(t1), str(bet_out), predictor, keep_brain_mask=True)
+            hdbet_predict(str(src), str(bet_out), predictor, keep_brain_mask=True)
             mask = ants.image_read(str(tmp / "brain_bet.nii.gz"))
 
             # 3) N4 on the head, limited to the brain mask
-            img = ants.image_read(str(t1))
+            img = ants.image_read(str(src))
             n4 = ants.n4_bias_field_correction(img, mask=mask)
             brain = n4 * mask
 
@@ -149,7 +180,10 @@ def main():
             np.save(OUT / "npy128" / f"{sid}.npy", to_cube(warped, box))
             lab = labels.loc[sid, "label_class"] if sid in labels.index else "?"
             save_qc(warped, f"{sid} | {lab}", OUT / "qc" / f"{sid}.png")
-            status = "ok"
+            # overlap with the template brain: good scans are ~0.96, rotated ones ~0.85
+            tm = tmask.numpy() > 0
+            dice = 2 * (wmask & tm).sum() / (wmask.sum() + tm.sum())
+            status = "ok" if dice > 0.92 else f"check alignment: dice {dice:.2f}"
         except Exception as e:  # keep going, log the problem
             status = f"error: {e}"
         finally:
